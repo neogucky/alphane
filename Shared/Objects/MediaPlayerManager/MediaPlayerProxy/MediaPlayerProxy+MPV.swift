@@ -280,7 +280,7 @@ extension MediaTrackIndexMap {
         var map = MediaTrackIndexMap()
 
         for (streamType, trackType) in [(MediaStreamType.audio, MPVTrackType.audio), (.subtitle, .subtitle)] {
-            let streams = mediaStreams.filter { $0.type == streamType && $0.isExternal != true }
+            let streams = mediaStreams.filter { $0.type == streamType && $0.isExternal != true && !$0.isSidecarSubtitle }
                 .sorted { ($0.index ?? -1) < ($1.index ?? -1) }
             let internalTracks = tracks.filter { $0.type == trackType && !$0.isExternal }
 

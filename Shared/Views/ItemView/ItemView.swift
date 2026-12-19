@@ -71,7 +71,7 @@ struct ItemView: View {
 
     #endif
 
-    @StateObject
+    @State
     private var focusCoordinator = FocusCoordinator(initial: Component.play)
     @StateObject
     private var provider: ItemContentGroupProvider

@@ -70,7 +70,9 @@ extension MediaPlayerItem {
         let deviceProfile = DeviceProfile.build(
             for: videoPlayerType,
             compatibilityMode: compatibilityMode,
-            maxBitrate: maxBitrate
+            maxBitrate: maxBitrate,
+            mediaSource: initialMediaSource,
+            audioStreamIndex: audioStreamIndex
         )
 
         var playbackInfo = PlaybackInfoDto()
@@ -98,23 +100,22 @@ extension MediaPlayerItem {
 
             guard let mediaSources = response.value.mediaSources else { return nil }
 
-            if let matchingTag = mediaSources.first(where: { $0.eTag == initialMediaSource.eTag }) {
+            if let tag = initialMediaSource.eTag,
+               let matchingTag = mediaSources.first(where: { $0.eTag == tag }) {
                 return matchingTag
+            }
+
+            if let initialID = initialMediaSource.id,
+               let matchingMediaSource = mediaSources.first(where: { $0.id == initialID }) {
+                return matchingMediaSource
             }
 
             for source in mediaSources {
                 if let openToken = source.openToken,
                    let id = source.id,
-                   openToken.contains(id)
-                {
+                   openToken.contains(id) {
                     return source
                 }
-            }
-
-            if let initialID = initialMediaSource.id,
-               let matchingMediaSource = mediaSources.first(where: { $0.id == initialID })
-            {
-                return matchingMediaSource
             }
 
             logger.warning("Unable to find matching media source, defaulting to first media source")

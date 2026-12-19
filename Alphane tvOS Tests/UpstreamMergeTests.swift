@@ -13,6 +13,60 @@ import XCTest
 @MainActor
 final class UpstreamMergeTests: XCTestCase {
 
+    func testTranscodingLimitsRetainPreferredAndSourceCodecs() throws {
+        let codecs = "aac,ac3,eac3,flac,opus,dts,mp3,vorbis,pcm_s16le,truehd"
+        let input = DeviceProfile(transcodingProfiles: [
+            TranscodingProfile(audioCodec: codecs, videoCodec: "h264,hevc"),
+        ])
+        let result = input.limitingTranscodingCodecLists(sourceAudioCodec: "TRUEHD", sourceVideoCodec: "hevc")
+        let profile = try XCTUnwrap(result.transcodingProfiles?.first)
+        let audio = try XCTUnwrap(profile.audioCodec)
+        XCTAssertLessThanOrEqual(audio.count, 40)
+        XCTAssertTrue(audio.hasPrefix("aac,"))
+        XCTAssertTrue(audio.hasSuffix(",truehd"))
+        XCTAssertEqual(profile.videoCodec, "h264,hevc")
+        XCTAssertEqual(input.transcodingProfiles?.first?.audioCodec, codecs)
+    }
+
+    func testResolutionCapsPreserveSourceShape() throws {
+        var video = MediaStream()
+        video.type = .video
+        video.width = 1440
+        video.height = 1080
+        let source = MediaSourceInfo(mediaStreams: [video])
+        let limits = try XCTUnwrap(PlaybackResolution.p720.codecProfile(for: source)?.conditions)
+        XCTAssertEqual(limits.first { $0.property == .width }?.value, "960")
+        XCTAssertEqual(limits.first { $0.property == .height }?.value, "720")
+        XCTAssertNil(PlaybackResolution.max.codecProfile(for: source))
+    }
+
+    func testSidecarDetectionUsesDeliveryAndStreamType() {
+        var stream = MediaStream()
+        stream.type = .subtitle
+        stream.isExternal = false
+        stream.isTextSubtitleStream = true
+        stream.deliveryMethod = .external
+        stream.deliveryURL = "/sub.vtt"
+        XCTAssertTrue(stream.isSidecarSubtitle)
+        stream.type = .audio
+        XCTAssertFalse(stream.isSidecarSubtitle)
+        stream.type = .subtitle
+        stream.deliveryURL = nil
+        XCTAssertFalse(stream.isSidecarSubtitle)
+    }
+
+    func testEquivalentUserDataKeysDoNotLoopButProgressStillUpdates() throws {
+        let record = ItemRecord(id: "movie")
+        var item = resumable("movie", title: "Movie")
+        try record.merge(ItemPatch.snapshot(item), revision: 1, program: nil)
+        item.userData?.key = "different-list-key"
+        let equivalent = try record.merge(ItemPatch.snapshot(item), revision: 2, program: nil)
+        XCTAssertFalse(equivalent.userDataChanged)
+        item.userData?.playbackPositionTicks = 125_000_000
+        let progress = try record.merge(ItemPatch.snapshot(item), revision: 3, program: nil)
+        XCTAssertTrue(progress.userDataChanged)
+    }
+
     func testSharedMetadataUpdatesPreviewWithoutChangingFocusedIdentity() throws {
         let store = ItemStore()
         let original = resumable("movie", title: "Old title")

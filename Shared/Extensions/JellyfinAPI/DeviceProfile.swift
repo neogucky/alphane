@@ -15,7 +15,9 @@ extension DeviceProfile {
         for videoPlayer: VideoPlayerType,
         compatibilityMode: PlaybackCompatibility,
         maxBitrate: Int? = nil,
-        maxResolution: PlaybackResolution = Defaults[.VideoPlayer.Playback.appMaximumResolution]
+        maxResolution: PlaybackResolution = Defaults[.VideoPlayer.Playback.appMaximumResolution],
+        mediaSource: MediaSourceInfo? = nil,
+        audioStreamIndex: Int? = nil
     ) -> DeviceProfile {
 
         var deviceProfile: DeviceProfile = .init()
@@ -32,7 +34,7 @@ extension DeviceProfile {
             deviceProfile.subtitleProfiles = videoPlayer.subtitleProfiles
         }
 
-        if let resolutionCodecProfile = maxResolution.codecProfile {
+        if let resolutionCodecProfile = maxResolution.codecProfile(for: mediaSource) {
             deviceProfile.codecProfiles?.append(resolutionCodecProfile)
         }
 
@@ -76,6 +78,17 @@ extension DeviceProfile {
                 }
             }
         }
+
+        let sourceAudioCodec = mediaSource?.mediaStreams?
+            .first(where: {
+                $0.type == .audio && $0.index == (audioStreamIndex ?? mediaSource?.defaultAudioStreamIndex)
+            })?.codec
+        let sourceVideoCodec = mediaSource?.mediaStreams?.first(where: { $0.type == .video })?.codec
+
+        deviceProfile = deviceProfile.limitingTranscodingCodecLists(
+            sourceAudioCodec: sourceAudioCodec,
+            sourceVideoCodec: sourceVideoCodec
+        )
 
         // MARK: - Assign the Bitrate if provided
 

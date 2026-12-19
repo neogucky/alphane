@@ -16,18 +16,11 @@ extension ItemView {
         @Environment(\.tabSafeAreaInsets)
         private var tabSafeAreaInsets
 
-        @EnvironmentObject
-        private var focusCoordinator: FocusCoordinator
-
         @ObservedObject
         var provider: ItemContentGroupProvider
 
         let groups: [any ContentGroup]
         let isEnhanced: Bool
-
-        private var isHeaderFocused: Bool {
-            focusCoordinator.lastFocusedIDs.contains(Component.header)
-        }
 
         private var backgroundImageItem: BaseItemDto {
             if provider.item.type == .person || provider.item.type == .musicArtist,
@@ -39,8 +32,44 @@ extension ItemView {
             }
         }
 
-        #if os(tvOS)
-        private var background: some View {
+        var body: some View {
+            ZStack {
+                #if os(tvOS)
+                AlphaneTheme.background
+                    .ignoresSafeArea()
+
+                if isEnhanced, provider.item.type == .person {
+                    HeaderFocusBackdrop(backgroundImageItem: backgroundImageItem)
+                        .ignoresSafeArea()
+                }
+                #endif
+
+                ScrollView {
+                    ContentGroupVStack(groups: groups)
+                        .edgePadding(.bottom)
+                        .padding(.top, isEnhanced ? 0 : tabSafeAreaInsets.top)
+                }
+                .trackingFrame(for: .scrollView)
+                .mainNavigationScrollObserver()
+                .ignoresSafeArea(.container, edges: isEnhanced ? .all : [.horizontal, .top])
+                .scrollIndicators(.hidden)
+            }
+        }
+    }
+
+    #if os(tvOS)
+    private struct HeaderFocusBackdrop: View {
+
+        let backgroundImageItem: BaseItemDto
+
+        @EnvironmentObject
+        private var focusCoordinator: FocusCoordinator
+
+        private var isHeaderFocused: Bool {
+            focusCoordinator.lastFocusedIDs.contains(Component.header)
+        }
+
+        var body: some View {
             ZStack {
                 AlphaneTheme.background
 
@@ -72,30 +101,6 @@ extension ItemView {
             .accessibilityHidden(true)
             .animation(.easeOut(duration: 0.2), value: isHeaderFocused)
         }
-        #endif
-
-        var body: some View {
-            ZStack {
-                #if os(tvOS)
-                AlphaneTheme.background
-                    .ignoresSafeArea()
-
-                if isEnhanced, provider.item.type == .person {
-                    background
-                        .ignoresSafeArea()
-                }
-                #endif
-
-                ScrollView {
-                    ContentGroupVStack(groups: groups)
-                        .edgePadding(.bottom)
-                        .padding(.top, isEnhanced ? 0 : tabSafeAreaInsets.top)
-                }
-                .trackingFrame(for: .scrollView)
-                .mainNavigationScrollObserver()
-                .ignoresSafeArea(.container, edges: isEnhanced ? .all : [.horizontal, .top])
-                .scrollIndicators(.hidden)
-            }
-        }
     }
+    #endif
 }
