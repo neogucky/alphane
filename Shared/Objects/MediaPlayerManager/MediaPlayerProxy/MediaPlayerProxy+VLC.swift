@@ -24,6 +24,56 @@ class VLCMediaPlayerProxy: VideoMediaPlayerLayoutConfigurable,
     let player = Player()
 
     private var pendingStartTime: Duration?
+    private var readiness = VLCPlaybackReadiness()
+    private var loadedItem: MediaPlayerItem?
+
+    @Published
+    private(set) var outputWaitRevision = 0
+
+    private var outputCount: UInt64 {
+        guard let statistics = player.statistics else { return 0 }
+
+        if loadedItem?.baseItem.mediaType == .audio || loadedItem?.baseItem.type == .audio {
+            return statistics.playedAudioBuffers
+        }
+        return statistics.displayedPictures
+    }
+
+    private func waitForOutput(restartingObservation: Bool = false) {
+        let wasWaiting = readiness.isWaiting
+        readiness.waitForOutput(after: outputCount)
+        isBuffering.value = true
+        if !wasWaiting || restartingObservation {
+            outputWaitRevision &+= 1
+        }
+    }
+
+    private func waitForSeek(to seconds: Duration, after count: UInt64) {
+        readiness.waitForSeek(to: seconds, after: count)
+        isBuffering.value = true
+        outputWaitRevision &+= 1
+    }
+
+    private func clearOutputWait() {
+        readiness.reset()
+        isBuffering.value = false
+    }
+
+    private func observeNativeTime(_ time: Duration) {
+        readiness.nativeTimeChanged(time, outputCount: outputCount)
+    }
+
+    private func observeOutput(for item: MediaPlayerItem) {
+        guard loadedItem === item, manager?.playbackItem === item else { return }
+
+        let count = outputCount
+        if count > 0 {
+            manager?.videoFramePresented(for: item)
+        }
+        if readiness.observeOutput(count) {
+            isBuffering.value = false
+        }
+    }
 
     weak var manager: MediaPlayerManager? {
         didSet {
@@ -38,6 +88,7 @@ class VLCMediaPlayerProxy: VideoMediaPlayerLayoutConfigurable,
     ]
 
     func play() {
+        waitForOutput(restartingObservation: true)
         if player.state == .paused {
             player.resume()
         } else {
@@ -55,27 +106,43 @@ class VLCMediaPlayerProxy: VideoMediaPlayerLayoutConfigurable,
 
     func stop() {
         pendingStartTime = nil
-        isBuffering.value = false
+        loadedItem = nil
+        clearOutputWait()
         player.stop()
     }
 
     func jumpForward(_ seconds: Duration) {
-        let target: Duration
-
-        if let runtime = manager?.item.runtime, let current = manager?.seconds {
-            let remaining = max(.zero, runtime - current)
-            target = min(seconds, remaining)
-        } else {
-            target = seconds
-        }
-
-        guard target > .zero else { return }
-
-        player.jump(by: target)
+        jump(by: seconds)
     }
 
     func jumpBackward(_ seconds: Duration) {
-        player.jump(by: .zero - seconds)
+        jump(by: .zero - seconds)
+    }
+
+    private func jump(by offset: Duration) {
+        if player.isSeekable, manager?.item.isLiveStream != true {
+            // Native relative jumps use the input clock, which can still be at
+            // the old position while an earlier seek waits for data. Accumulate
+            // VOD jumps from the requested position and seek there absolutely.
+            let current = readiness.pendingSeekTarget ?? player.currentTime
+            var target = max(.zero, current + offset)
+            if let runtime = player.duration ?? manager?.item.runtime {
+                target = min(target, runtime)
+            }
+            guard target != current else { return }
+
+            setSeconds(target)
+        } else {
+            // Live/unknown timelines retain libVLC's lenient relative operation.
+            // Its UI estimate cannot acknowledge an absolute target.
+            let count = outputCount
+            if player.jump(by: offset) {
+                readiness.reset()
+                readiness.waitForOutput(after: count)
+                isBuffering.value = true
+                outputWaitRevision &+= 1
+            }
+        }
     }
 
     func setRate(_ rate: Double) {
@@ -92,7 +159,9 @@ class VLCMediaPlayerProxy: VideoMediaPlayerLayoutConfigurable,
         pendingStartTime = nil
 
         do {
+            let count = outputCount
             try player.seek(to: seconds)
+            waitForSeek(to: seconds, after: count)
         } catch {
             log(error)
         }
@@ -152,6 +221,7 @@ class VLCMediaPlayerProxy: VideoMediaPlayerLayoutConfigurable,
     }
 
     private func failPlayback(_ error: Error) {
+        clearOutputWait()
         manager?.logger.error("SwiftVLC error: \(error)")
         manager?.error(ErrorMessage("VLC player error: \(error.localizedDescription)"))
     }
@@ -167,7 +237,9 @@ class VLCMediaPlayerProxy: VideoMediaPlayerLayoutConfigurable,
         self.pendingStartTime = nil
 
         do {
+            let count = outputCount
             try player.seek(to: pendingStartTime)
+            waitForSeek(to: pendingStartTime, after: count)
             manager?.seconds = pendingStartTime
         } catch {
             log(error)
@@ -178,6 +250,10 @@ class VLCMediaPlayerProxy: VideoMediaPlayerLayoutConfigurable,
 
     private func play(_ item: MediaPlayerItem, subtitleConfiguration: SubtitleConfiguration) {
         do {
+            loadedItem = item
+            readiness.reset()
+            readiness.waitForOutput(after: 0)
+            isBuffering.value = true
             let media = try Media(url: item.url)
 
             let startSeconds = max(
@@ -203,6 +279,7 @@ class VLCMediaPlayerProxy: VideoMediaPlayerLayoutConfigurable,
             }
 
             try player.play(media)
+            outputWaitRevision &+= 1
             setSubtitleConfiguration(subtitleConfiguration)
         } catch {
             pendingStartTime = nil
@@ -247,20 +324,34 @@ extension VLCMediaPlayerProxy {
             if let playbackItem = manager.playbackItem, manager.state != .stopped {
                 videoSurface
                     .task(id: ObjectIdentifier(playbackItem)) {
+                        // Subscribe before starting playback; UI currentTime also
+                        // publishes optimistic positions without native time events.
+                        let events = proxy.player.events(filter: { event in
+                            if case .timeChanged = event {
+                                return true
+                            }
+                            return false
+                        })
                         proxy.play(playbackItem, subtitleConfiguration: subtitleConfiguration)
+                        for await event in events {
+                            guard !Task.isCancelled, manager.playbackItem === playbackItem else { return }
 
-                        // libVLC's .playing event can precede the first decoded frame.
-                        // Poll only during startup, including a first frame loaded while paused.
+                            if case let .timeChanged(time) = event {
+                                proxy.observeNativeTime(time)
+                            }
+                        }
+                    }
+                    .task(id: proxy.outputWaitRevision) {
+                        // Inspect output only during startup or a pending stall/seek.
+                        // A .playing event or 100% input fill can precede decoding.
                         while !Task.isCancelled,
+                              proxy.loadedItem === playbackItem,
                               manager.playbackItem === playbackItem,
                               manager.state != .stopped,
                               manager.state != .error,
-                              !manager.hasPresentedVideoFrame
+                              !manager.hasPresentedVideoFrame || (proxy.readiness.isWaiting && manager.playbackRequestStatus == .playing)
                         {
-                            if (proxy.player.statistics?.displayedPictures ?? 0) > 0 {
-                                manager.videoFramePresented(for: playbackItem)
-                                break
-                            }
+                            proxy.observeOutput(for: playbackItem)
                             do {
                                 try await Task.sleep(for: .milliseconds(100))
                             } catch {
@@ -276,14 +367,12 @@ extension VLCMediaPlayerProxy {
                               newSeconds == proxy.player.currentTime
                         else { return }
 
+                        let position = proxy.readiness.pendingSeekTarget ?? newSeconds
                         if !isScrubbing {
-                            viewState.scrubbedSeconds.value = newSeconds
+                            viewState.scrubbedSeconds.value = position
                         }
 
-                        manager.seconds = newSeconds
-                        if proxy.player.state == .playing {
-                            proxy.isBuffering.value = false
-                        }
+                        manager.seconds = position
 
                         if let statistics = proxy.player.statistics {
                             proxy.droppedFrames.value = Int(clamping: statistics.lostPictures)
@@ -295,15 +384,14 @@ extension VLCMediaPlayerProxy {
 
                         switch state {
                         case .buffering, .opening:
-                            proxy.isBuffering.value = true
+                            proxy.waitForOutput()
 
                         case .error:
-                            proxy.isBuffering.value = false
+                            proxy.clearOutputWait()
                             manager.error(ErrorMessage("VLC player is unable to perform playback"))
 
                         case .playing:
                             proxy.applyPendingStartTimeIfPossible()
-                            proxy.isBuffering.value = false
                             manager.setPlaybackRequestStatus(status: .playing)
                             proxy.setRate(manager.rate)
                             playbackItem.switchTrack(type: .audio, index: playbackItem.selectedAudioStreamIndex)
@@ -311,7 +399,6 @@ extension VLCMediaPlayerProxy {
                             manager.applyPlaybackOffsets()
 
                         case .paused:
-                            proxy.isBuffering.value = false
                             manager.setPlaybackRequestStatus(status: .paused)
 
                         case .idle, .stopped, .stopping: ()
@@ -321,9 +408,7 @@ extension VLCMediaPlayerProxy {
                         guard proxy.player.state == .playing else { return }
 
                         if fill < 0.9 {
-                            proxy.isBuffering.value = true
-                        } else if fill >= 1 {
-                            proxy.isBuffering.value = false
+                            proxy.waitForOutput()
                         }
                     }
                     .onChange(of: proxy.player.isSeekable) { _, isSeekable in
@@ -339,7 +424,7 @@ extension VLCMediaPlayerProxy {
                         if let runtime = playbackItem.baseItem.runtime {
                             manager.seconds = runtime
                         }
-                        proxy.isBuffering.value = false
+                        proxy.clearOutputWait()
                         manager.ended()
                     }
                     .onChange(of: proxy.player.audioTracks) {

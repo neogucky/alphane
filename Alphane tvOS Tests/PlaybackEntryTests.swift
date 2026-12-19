@@ -101,7 +101,13 @@ final class PlaybackEntryTests: XCTestCase {
         XCTAssertTrue(container.responds(to: action))
         container.perform(action)
         for _ in 0 ..< 80 {
-            if manager.state == .stopped, coordinator.presentedFullScreen == nil {
+            // Clearing the route precedes UIKit's animated dismissal/focus return.
+            // Await the actual destination, not just the model transition.
+            if manager.state == .stopped, coordinator.presentedFullScreen == nil,
+               window.rootViewController?.presentedViewController == nil,
+               let focused = UIFocusSystem(for: window)?.focusedItem,
+               focused.canBecomeFocused, window.contains(focused)
+            {
                 break
             }
             try await Task.sleep(for: .milliseconds(25))
